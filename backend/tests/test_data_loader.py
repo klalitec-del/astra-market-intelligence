@@ -36,6 +36,7 @@ def fake_response(timeframe, candles=None):
         "symbol": "EUR/USD",
         "timeframe": timeframe,
         "data_source": "TWELVE_DATA",
+        "exchange_timezone": "America/New_York",
         "warning": "Test data only.",
         "stale": False,
         "candles": candles or make_candles(),

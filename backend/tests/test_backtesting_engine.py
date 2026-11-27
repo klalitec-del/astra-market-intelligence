@@ -1593,3 +1593,145 @@ def test_engine_uses_snapshot_time_commission_conversion_rate(
     # Estimated exit commission: 0.10 EUR × 1.50 = $0.15.
     assert snapshot.unrealized_profit == pytest.approx(0.73)
     assert snapshot.equity == pytest.approx(10000.73)
+
+
+def make_daily_market_data(
+    daily_session_closes=None,
+):
+    return HistoricalMarketData(
+        symbol="EUR/USD",
+        start_date="2026-01-01",
+        end_date="2026-01-03",
+        timeframe_data={
+            "15M": [],
+            "1H": [],
+            "4H": [],
+            "1D": [
+                {
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "open": 1.10,
+                    "high": 1.12,
+                    "low": 1.09,
+                    "close": 1.11,
+                }
+            ],
+        },
+        daily_session_closes=daily_session_closes or {},
+    )
+
+
+def test_run_rejects_daily_candles_without_session_close_metadata(engine):
+    market_data = make_daily_market_data()
+
+    with pytest.raises(ValueError, match="Missing explicit session-close"):
+        engine.run(market_data)
+
+
+def test_run_rejects_missing_daily_session_close_entry(engine):
+    market_data = make_daily_market_data(
+        daily_session_closes={
+            "2026-01-02T00:00:00+00:00": datetime.fromisoformat(
+                "2026-01-03T00:00:00+00:00"
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="Missing explicit session-close"):
+        engine.run(market_data)
+
+
+def test_run_rejects_extra_daily_session_close_entry(engine):
+    market_data = make_daily_market_data(
+        daily_session_closes={
+            "2026-01-01T00:00:00+00:00": datetime.fromisoformat(
+                "2026-01-02T00:00:00+00:00"
+            ),
+            "2026-01-02T00:00:00+00:00": datetime.fromisoformat(
+                "2026-01-03T00:00:00+00:00"
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="without matching candles"):
+        engine.run(market_data)
+
+
+def test_run_rejects_timezone_naive_daily_session_close(engine):
+    market_data = make_daily_market_data(
+        daily_session_closes={
+            "2026-01-01T00:00:00+00:00": datetime(2026, 1, 2)
+        }
+    )
+
+    with pytest.raises(ValueError, match="must be timezone-aware"):
+        engine.run(market_data)
+
+
+@pytest.mark.parametrize(
+    "close_time",
+    [
+        datetime.fromisoformat("2026-01-01T00:00:00+00:00"),
+        datetime.fromisoformat("2025-12-31T23:59:59+00:00"),
+    ],
+)
+def test_run_rejects_daily_session_close_not_after_candle(
+    engine,
+    close_time,
+):
+    market_data = make_daily_market_data(
+        daily_session_closes={
+            "2026-01-01T00:00:00+00:00": close_time
+        }
+    )
+
+    with pytest.raises(ValueError, match="must be later than"):
+        engine.run(market_data)
+
+
+def test_run_accepts_valid_daily_session_close_metadata(engine):
+    market_data = make_daily_market_data(
+        daily_session_closes={
+            "2026-01-01T00:00:00+00:00": datetime.fromisoformat(
+                "2026-01-02T00:00:00+00:00"
+            )
+        }
+    )
+
+    result = engine.run(market_data)
+
+    assert result is engine.result
+    assert engine.market_data is market_data
+
+
+def test_run_rejects_invalid_daily_metadata_before_changing_engine_state(
+    engine,
+):
+    market_data = make_daily_market_data()
+
+    engine.balance = 7500.0
+
+    with pytest.raises(ValueError, match="Missing explicit session-close"):
+        engine.run(market_data)
+
+    assert engine.balance == 7500.0
+    assert engine.result is None
+    assert engine.market_data is None
+
+
+def test_run_accepts_no_daily_candles_without_session_close_metadata(engine):
+    market_data = HistoricalMarketData(
+        symbol="EUR/USD",
+        start_date="2026-01-01",
+        end_date="2026-01-01",
+        timeframe_data={
+            "15M": [],
+            "1H": [],
+            "4H": [],
+            "1D": [],
+        },
+    )
+
+    result = engine.run(market_data)
+
+    assert result is engine.result
+    assert result.total_candles == 0

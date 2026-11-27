@@ -31,7 +31,6 @@ class BacktestEngine:
         self,
         config: BacktestConfig,
         instrument: InstrumentSpec,
-        daily_session_closes: dict[str, datetime] | None = None,
     ):
         if not isinstance(config, BacktestConfig):
             raise ValueError(
@@ -58,30 +57,8 @@ class BacktestEngine:
                 "Initial balance must be a positive finite number."
             )
 
-        if daily_session_closes is not None:
-            if not isinstance(daily_session_closes, dict):
-                raise ValueError(
-                    "daily_session_closes must be a dictionary."
-                )
-
-            for timestamp, close_time in daily_session_closes.items():
-                if not isinstance(timestamp, str):
-                    raise ValueError(
-                        "Daily candle timestamps must be strings."
-                    )
-
-                if (
-                    not isinstance(close_time, datetime)
-                    or close_time.tzinfo is None
-                    or close_time.utcoffset() is None
-                ):
-                    raise ValueError(
-                        "Daily session-close times must be timezone-aware."
-                    )
-
         self.config = config
         self.instrument = instrument
-        self.daily_session_closes = daily_session_closes or {}
 
         # Validate and normalize account and commission currencies.
         for currency_name in (
@@ -513,7 +490,7 @@ class BacktestEngine:
             timeframe_data=market_data.timeframe_data,
             decision_time=decision_time,
             config=self.config,
-            daily_session_closes=self.daily_session_closes,
+            daily_session_closes=market_data.daily_session_closes,
         )
 
         if not signal["signal_found"]:
@@ -568,11 +545,124 @@ class BacktestEngine:
 
         return signal
 
+    def _validate_daily_session_closes(
+        self,
+        market_data: HistoricalMarketData,
+    ) -> None:
+        """Validate explicit session-close metadata for every Daily candle."""
+
+        if not isinstance(market_data, HistoricalMarketData):
+            raise TypeError(
+                "market_data must be a HistoricalMarketData instance."
+            )
+
+        if not isinstance(market_data.timeframe_data, dict):
+            raise ValueError(
+                "timeframe_data must be a dictionary."
+            )
+
+        daily_candles = market_data.timeframe_data.get("1D", [])
+        daily_session_closes = market_data.daily_session_closes
+
+        if not isinstance(daily_candles, list):
+            raise ValueError(
+                "Daily timeframe data must be a list."
+            )
+
+        if not isinstance(daily_session_closes, dict):
+            raise ValueError(
+                "daily_session_closes must be a dictionary."
+            )
+
+        expected_timestamps = set()
+
+        for candle in daily_candles:
+            if not isinstance(candle, dict):
+                raise ValueError(
+                    "Every Daily candle must be a dictionary."
+                )
+
+            timestamp = candle.get("timestamp")
+
+            if not isinstance(timestamp, str) or not timestamp:
+                raise ValueError(
+                    "Every Daily candle must have a valid timestamp string."
+                )
+
+            try:
+                candle_time = datetime.fromisoformat(
+                    timestamp.replace("Z", "+00:00")
+                )
+            except ValueError as error:
+                raise ValueError(
+                    f"Invalid Daily candle timestamp: {timestamp}"
+                ) from error
+
+            if (
+                candle_time.tzinfo is None
+                or candle_time.utcoffset() is None
+            ):
+                raise ValueError(
+                    "Daily candle timestamps must be timezone-aware."
+                )
+
+            expected_timestamps.add(timestamp)
+
+        for timestamp, close_time in daily_session_closes.items():
+            if not isinstance(timestamp, str) or not timestamp:
+                raise ValueError(
+                    "Daily session-close keys must be non-empty strings."
+                )
+
+            if (
+                not isinstance(close_time, datetime)
+                or close_time.tzinfo is None
+                or close_time.utcoffset() is None
+            ):
+                raise ValueError(
+                    "Daily session-close times must be timezone-aware."
+                )
+
+        missing_timestamps = (
+            expected_timestamps - daily_session_closes.keys()
+        )
+
+        if missing_timestamps:
+            raise ValueError(
+                "Missing explicit session-close metadata for Daily "
+                f"candles: {sorted(missing_timestamps)}"
+            )
+
+        extra_timestamps = (
+            daily_session_closes.keys() - expected_timestamps
+        )
+
+        if extra_timestamps:
+            raise ValueError(
+                "Daily session-close metadata contains timestamps "
+                f"without matching candles: {sorted(extra_timestamps)}"
+            )
+
+        for timestamp in expected_timestamps:
+            candle_time = datetime.fromisoformat(
+                timestamp.replace("Z", "+00:00")
+            )
+            close_time = daily_session_closes[timestamp]
+
+            if close_time <= candle_time:
+                raise ValueError(
+                    "Daily session-close time must be later than "
+                    f"its candle timestamp: {timestamp}"
+                )
+
     def run(
         self,
         market_data: HistoricalMarketData,
     ) -> BacktestResult:
         """Run the complete backtest over historical market data."""
+
+        # Reject invalid Daily metadata before changing engine state.
+        self._validate_daily_session_closes(market_data)
 
         # Reset the account balance for a fresh backtest.
         self.balance = float(self.config.initial_balance)

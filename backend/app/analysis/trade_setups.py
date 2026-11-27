@@ -24,6 +24,153 @@ def _no_setup(reason: str) -> dict[str, Any]:
     }
 
 
+
+def _find_entry_zone_pois(
+    multi_timeframe_analysis: dict[str, Any],
+    poi_key: str,
+    expected_direction: str,
+    entry_lower: float,
+    entry_upper: float,
+) -> list[dict[str, Any]]:
+    """Find valid directional POIs overlapping the proposed entry zone."""
+
+    poi_timeframes = multi_timeframe_analysis.get(poi_key, {})
+
+    if not isinstance(poi_timeframes, dict):
+        return []
+
+    matches = []
+    timeframe_order = ("1D", "4H", "1H", "15M")
+
+    for timeframe in timeframe_order:
+        timeframe_pois = poi_timeframes.get(timeframe, [])
+
+        if not isinstance(timeframe_pois, list):
+            continue
+
+        for poi in timeframe_pois:
+            if not isinstance(poi, dict):
+                continue
+
+            if poi.get("direction") != expected_direction:
+                continue
+
+            if poi.get("status") not in ("fresh", "mitigated"):
+                continue
+
+            zone_low = poi.get("zone_low")
+            zone_high = poi.get("zone_high")
+
+            if (
+                isinstance(zone_low, bool)
+                or isinstance(zone_high, bool)
+                or not isinstance(zone_low, (int, float))
+                or not isinstance(zone_high, (int, float))
+                or not math.isfinite(zone_low)
+                or not math.isfinite(zone_high)
+                or zone_low >= zone_high
+            ):
+                continue
+
+            if zone_low <= entry_upper and zone_high >= entry_lower:
+                matches.append({
+                    "timeframe": timeframe,
+                    "direction": expected_direction,
+                    "status": poi["status"],
+                    "zone_low": round(zone_low, 8),
+                    "zone_high": round(zone_high, 8),
+                    "origin_timestamp": poi.get("origin_timestamp"),
+                    "confirmed_at_timestamp": poi.get(
+                        "confirmed_at_timestamp"
+                    ),
+                    "confirmation_event": poi.get("confirmation_event"),
+                })
+
+    matches.sort(
+        key=lambda item: (
+            item["status"] != "fresh",
+            timeframe_order.index(item["timeframe"]),
+        )
+    )
+
+    return matches
+
+def _find_entry_zone_order_blocks(
+    multi_timeframe_analysis: dict[str, Any],
+    expected_direction: str,
+    entry_lower: float,
+    entry_upper: float,
+) -> list[dict[str, Any]]:
+    """Find valid directional order blocks overlapping the entry zone."""
+
+    order_block_timeframes = multi_timeframe_analysis.get(
+        "order_block_analyses", {}
+    )
+
+    if not isinstance(order_block_timeframes, dict):
+        return []
+
+    matches = []
+    timeframe_order = ("1D", "4H", "1H", "15M")
+
+    for timeframe in timeframe_order:
+        timeframe_blocks = order_block_timeframes.get(timeframe, [])
+
+        if not isinstance(timeframe_blocks, list):
+            continue
+
+        for block in timeframe_blocks:
+            if not isinstance(block, dict):
+                continue
+
+            if block.get("direction") != expected_direction:
+                continue
+
+            if block.get("status") not in ("fresh", "mitigated"):
+                continue
+
+            zone_low = block.get("zone_low")
+            zone_high = block.get("zone_high")
+
+            if (
+                isinstance(zone_low, bool)
+                or isinstance(zone_high, bool)
+                or not isinstance(zone_low, (int, float))
+                or not isinstance(zone_high, (int, float))
+                or not math.isfinite(zone_low)
+                or not math.isfinite(zone_high)
+                or zone_low >= zone_high
+            ):
+                continue
+
+            if zone_low <= entry_upper and zone_high >= entry_lower:
+                matches.append({
+                    "timeframe": timeframe,
+                    "direction": expected_direction,
+                    "status": block["status"],
+                    "zone_low": round(zone_low, 8),
+                    "zone_high": round(zone_high, 8),
+                    "origin_timestamp": block.get("origin_timestamp"),
+                    "confirmation_timestamp": block.get(
+                        "confirmation_timestamp"
+                    ),
+                    "retest_count": block.get("retest_count", 0),
+                    "age_candles": block.get("age_candles"),
+                    "displacement_strength": block.get(
+                        "displacement_strength"
+                    ),
+                })
+
+    matches.sort(
+        key=lambda item: (
+            item["status"] != "fresh",
+            timeframe_order.index(item["timeframe"]),
+        )
+    )
+
+    return matches
+
+
 def generate_trade_setup(
     multi_timeframe_analysis: dict[str, Any],
     support_resistance_analysis: dict[str, Any],
@@ -80,10 +227,18 @@ def generate_trade_setup(
 
     events = fifteen_minute_analysis.get("events", [])
 
-    if not events:
+    # Only BOS and CHOCH events count as structural confirmation.
+    # Liquidity sweeps must not hide an earlier structural event.
+    structural_events = [
+        event
+        for event in events
+        if event.get("type") in ("BOS", "CHOCH")
+    ]
+
+    if not structural_events:
         return _no_setup("No confirmed 15M structural event was found.")
 
-    latest_event = events[-1]
+    latest_event = structural_events[-1]
 
     expected_direction = bias
 
@@ -91,11 +246,6 @@ def generate_trade_setup(
         return _no_setup(
             "The latest 15M structural event does not agree "
             "with the higher-timeframe bias."
-        )
-
-    if latest_event.get("type") not in ("BOS", "CHOCH"):
-        return _no_setup(
-            "The latest 15M event is not a confirmed BOS or CHOCH."
         )
 
     zones = support_resistance_analysis.get("zones", [])
@@ -223,6 +373,27 @@ def generate_trade_setup(
             f"{min_risk_reward}:1."
         )
 
+    internal_poi_matches = _find_entry_zone_pois(
+        multi_timeframe_analysis,
+        "internal_points_of_interest",
+        bias,
+        entry_zone["lower_bound"],
+        entry_zone["upper_bound"],
+    )
+
+    major_poi_matches = _find_entry_zone_pois(
+        multi_timeframe_analysis,
+        "major_points_of_interest",
+        bias,
+        entry_zone["lower_bound"],
+        entry_zone["upper_bound"],
+    )
+    order_block_matches = _find_entry_zone_order_blocks(
+        multi_timeframe_analysis,
+        bias,
+        entry_zone["lower_bound"],
+        entry_zone["upper_bound"],
+    )
     return {
         "setup_found": True,
         "status": "candidate",
@@ -252,5 +423,15 @@ def generate_trade_setup(
             },
             "entry_zone_type": entry_type,
             "target_zone_type": target_type,
+            "poi_confluence": {
+                "internal": internal_poi_matches,
+                "major": major_poi_matches,
+                "has_internal_overlap": bool(internal_poi_matches),
+                "has_major_overlap": bool(major_poi_matches),
+            },
+            "order_block_confluence": {
+                "blocks": order_block_matches,
+                "has_overlap": bool(order_block_matches),
+            },
         },
     }

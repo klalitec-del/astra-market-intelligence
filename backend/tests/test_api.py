@@ -98,6 +98,7 @@ def test_backtesting_instruments_returns_correct_contract_specs():
     assert eurjpy["profit_currency"] == "JPY"
     assert eurjpy["margin_currency"] == "EUR"
 
+
 def test_demo_candles_returns_simulated_data():
     response = client.get("/api/demo/candles")
 
@@ -215,6 +216,7 @@ def test_structure_analysis_rejects_empty_symbol():
 
 def test_structure_analysis_rejects_candles_out_of_order():
     candles = make_candles()
+
     candles[1]["timestamp"], candles[2]["timestamp"] = (
         candles[2]["timestamp"],
         candles[1]["timestamp"],
@@ -263,6 +265,7 @@ def test_structure_analysis_rejects_negative_volume():
 
     assert response.status_code == 422
 
+
 def make_multi_timeframe_payload():
     """Create valid candle data for all four timeframes."""
 
@@ -291,6 +294,7 @@ def test_multi_timeframe_analysis_returns_expected_fields():
     assert data["data_source"] == "CLIENT_SUPPLIED"
     assert data["analysis_status"] == "completed"
 
+    # Internal structure fields.
     assert "timeframe_directions" in data
     assert "higher_timeframe_bias" in data
     assert "alignment" in data
@@ -298,6 +302,28 @@ def test_multi_timeframe_analysis_returns_expected_fields():
     assert "timeframe_analyses" in data
 
     assert set(data["timeframe_directions"]) == {
+        "1D", "4H", "1H", "15M"
+    }
+
+    # Major structure fields.
+    assert "major_timeframe_directions" in data
+    assert "major_higher_timeframe_bias" in data
+    assert "major_alignment" in data
+    assert "major_insufficient_timeframes" in data
+    assert "major_timeframe_analyses" in data
+
+    assert set(data["major_timeframe_directions"]) == {
+        "1D", "4H", "1H", "15M"
+    }
+
+    assert set(data["major_timeframe_analyses"]) == {
+        "1D", "4H", "1H", "15M"
+    }
+
+    # Internal-versus-major comparison.
+    assert "internal_major_alignment" in data
+
+    assert set(data["internal_major_alignment"]) == {
         "1D", "4H", "1H", "15M"
     }
 
@@ -356,7 +382,6 @@ def test_multi_timeframe_analysis_rejects_unordered_candles():
     assert response.status_code == 422
 
 
-
 def test_live_multi_timeframe_analysis_fetches_all_timeframes(
     monkeypatch,
 ):
@@ -380,6 +405,7 @@ def test_live_multi_timeframe_analysis_fetches_all_timeframes(
         }
 
         return {
+            # Internal structure.
             "timeframe_directions": {
                 "1D": "bullish",
                 "4H": "bullish",
@@ -390,6 +416,26 @@ def test_live_multi_timeframe_analysis_fetches_all_timeframes(
             "alignment": "fully_aligned",
             "insufficient_timeframes": [],
             "timeframe_analyses": {},
+
+            # Major structure.
+            "major_timeframe_directions": {
+                "1D": "bearish",
+                "4H": "bearish",
+                "1H": "bearish",
+                "15M": "bearish",
+            },
+            "major_higher_timeframe_bias": "bearish",
+            "major_alignment": "fully_aligned",
+            "major_insufficient_timeframes": [],
+            "major_timeframe_analyses": {},
+
+            # Internal-versus-major comparison.
+            "internal_major_alignment": {
+                "1D": "conflicting",
+                "4H": "conflicting",
+                "1H": "conflicting",
+                "15M": "conflicting",
+            },
         }
 
     monkeypatch.setattr(
@@ -417,8 +463,22 @@ def test_live_multi_timeframe_analysis_fetches_all_timeframes(
     assert data["data_source"] == "TWELVE_DATA"
     assert data["analysis_status"] == "completed"
 
+    # Internal structure response.
     assert data["higher_timeframe_bias"] == "bullish"
     assert data["alignment"] == "fully_aligned"
+
+    # Major structure response.
+    assert data["major_higher_timeframe_bias"] == "bearish"
+    assert data["major_alignment"] == "fully_aligned"
+
+    assert set(data["major_timeframe_directions"]) == {
+        "1D", "4H", "1H", "15M"
+    }
+
+    assert all(
+        value == "conflicting"
+        for value in data["internal_major_alignment"].values()
+    )
 
     assert set(calls) == {"1D", "H4", "H1", "M15"}
 
@@ -546,6 +606,13 @@ def test_trade_setup_endpoint_returns_expected_fields():
     assert "multi_timeframe_analysis" in data
     assert "support_resistance_analysis" in data
     assert "trade_setup_analysis" in data
+
+    # Confirm major analysis is also included.
+    multi_timeframe = data["multi_timeframe_analysis"]
+
+    assert "major_higher_timeframe_bias" in multi_timeframe
+    assert "major_alignment" in multi_timeframe
+    assert "internal_major_alignment" in multi_timeframe
 
     trade_result = data["trade_setup_analysis"]
 

@@ -1,3 +1,6 @@
+import json
+from datetime import date, datetime, timezone
+
 import pytest
 from fastapi import HTTPException
 
@@ -500,3 +503,130 @@ def test_historical_request_does_not_use_stale_cache_fallback(
         )
 
     assert error.value.status_code == 503
+
+
+class FakeProviderResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+def make_daily_provider_payload(count=10, exchange_timezone="America/New_York"):
+    from datetime import timedelta
+
+    start = date(2026, 3, 1)
+    values = []
+
+    for index in range(count):
+        candle_date = start + timedelta(days=index)
+        values.append({
+            "datetime": candle_date.isoformat(),
+            "open": "1.1000",
+            "high": "1.1050",
+            "low": "1.0950",
+            "close": "1.1020",
+        })
+
+    return {
+        "meta": {
+            "symbol": "EUR/USD",
+            "exchange_timezone": exchange_timezone,
+        },
+        "values": list(reversed(values)),
+    }
+
+
+def mock_provider_response(monkeypatch, payload):
+    monkeypatch.setenv("TWELVE_DATA_API_KEY", "test-api-key")
+    monkeypatch.setattr(
+        twelve_data,
+        "urlopen",
+        lambda request, timeout: FakeProviderResponse(payload),
+    )
+
+
+def test_historical_daily_candles_keep_newest_and_use_exchange_timezone(
+    monkeypatch,
+):
+    payload = make_daily_provider_payload(count=10)
+    mock_provider_response(monkeypatch, payload)
+
+    result = twelve_data._fetch_candles_from_provider(
+        symbol="EUR/USD",
+        timeframe="1D",
+        start_date="2026-03-01",
+        end_date="2026-03-10",
+        now=datetime(2026, 3, 12, tzinfo=timezone.utc),
+    )
+
+    assert len(result["candles"]) == 10
+    assert result["candles_excluded_as_incomplete"] == 0
+    assert result["candles"][-1]["timestamp"] == "2026-03-10T04:00:00+00:00"
+    assert result["candles"][0]["timestamp"] == "2026-03-01T05:00:00+00:00"
+
+
+def test_live_daily_candles_exclude_newest_candle(monkeypatch):
+    payload = make_daily_provider_payload(count=11)
+    mock_provider_response(monkeypatch, payload)
+
+    result = twelve_data._fetch_candles_from_provider(
+        symbol="EUR/USD",
+        timeframe="1D",
+        count=30,
+        now=datetime(2026, 3, 12, tzinfo=timezone.utc),
+    )
+
+    assert len(result["candles"]) == 10
+    assert result["candles_excluded_as_incomplete"] == 1
+    assert result["candles"][-1]["timestamp"] == "2026-03-10T04:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "exchange_timezone",
+    [None, "Invalid/Timezone"],
+)
+def test_daily_candles_reject_missing_or_invalid_exchange_timezone(
+    monkeypatch,
+    exchange_timezone,
+):
+    payload = make_daily_provider_payload(
+        count=10,
+        exchange_timezone=exchange_timezone,
+    )
+    mock_provider_response(monkeypatch, payload)
+
+    with pytest.raises(HTTPException) as error:
+        twelve_data._fetch_candles_from_provider(
+            symbol="EUR/USD",
+            timeframe="1D",
+            start_date="2026-03-01",
+            end_date="2026-03-10",
+        )
+
+    assert error.value.status_code == 502
+    assert error.value.detail == "Twelve Data returned malformed candle data."
+
+
+def test_historical_daily_request_excludes_current_exchange_date(monkeypatch):
+    payload = make_daily_provider_payload(count=11)
+    mock_provider_response(monkeypatch, payload)
+
+    result = twelve_data._fetch_candles_from_provider(
+        symbol="EUR/USD",
+        timeframe="1D",
+        start_date="2026-03-01",
+        end_date="2026-03-11",
+        now=datetime(2026, 3, 11, 12, tzinfo=timezone.utc),
+    )
+
+    assert len(result["candles"]) == 10
+    assert result["candles_excluded_as_incomplete"] == 1
+    assert result["candles"][-1]["timestamp"] == "2026-03-10T04:00:00+00:00"

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import math
 from typing import Any
 
@@ -46,6 +47,9 @@ class HistoricalMarketData:
         default_factory=dict
     )
 
+    daily_session_closes: dict[str, datetime] = field(default_factory=dict)
+    candles_excluded_as_incomplete: dict[str, int] = field(default_factory=dict)
+
     @property
     def total_candles(self) -> int:
         """Total candles across all primary timeframes."""
@@ -81,6 +85,52 @@ def _parse_timestamp(value: Any) -> datetime:
         )
 
     return timestamp.astimezone(timezone.utc)
+
+
+def _build_daily_session_closes(
+    candles: list[dict[str, Any]],
+    exchange_timezone: str,
+) -> dict[str, datetime]:
+    """Calculate the next local calendar-day boundary for each Daily bar."""
+
+    if not isinstance(exchange_timezone, str) or not exchange_timezone:
+        raise ValueError(
+            "Daily candles require provider exchange_timezone metadata."
+        )
+
+    try:
+        local_timezone = ZoneInfo(exchange_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ValueError(
+            f"Invalid provider exchange timezone: {exchange_timezone}"
+        ) from error
+
+    session_closes = {}
+
+    for candle in candles:
+        timestamp_string = candle["timestamp"]
+        candle_open = _parse_timestamp(timestamp_string)
+        local_open = candle_open.astimezone(local_timezone)
+
+        next_local_date = local_open.date() + timedelta(days=1)
+
+        local_close = datetime.combine(
+            next_local_date,
+            local_open.timetz().replace(tzinfo=None),
+            tzinfo=local_timezone,
+        )
+
+        session_close = local_close.astimezone(timezone.utc)
+
+        if session_close <= candle_open:
+            raise ValueError(
+                "Calculated Daily bar boundary must be later "
+                "than its opening timestamp."
+            )
+
+        session_closes[timestamp_string] = session_close
+
+    return session_closes
 
 
 def _validate_candle(candle: Any) -> datetime:
@@ -329,6 +379,7 @@ def load_historical_market_data(
     force_refresh: bool = False,
     conversion_symbols: list[str] | None = None,
     market_data_symbol: str | None = None,
+    daily_session_closes: dict[str, datetime] | None = None,
 ) -> HistoricalMarketData:
     """
     Load historical candles for all four backtesting timeframes.
@@ -367,6 +418,12 @@ def load_historical_market_data(
         market_data_symbol:
             Canonical symbol used by the backtesting engine,
             e.g. EURUSD. Defaults to the provider symbol.
+
+        daily_session_closes:
+            Optional explicit mapping from exact Daily candle timestamp
+            strings to timezone-aware completion boundaries. When omitted,
+            boundaries are derived from Twelve Data's Daily candle
+            timestamps and exchange timezone.
     """
 
     if not isinstance(symbol, str) or not symbol.strip():
@@ -414,9 +471,41 @@ def load_historical_market_data(
         conversion_symbols
     )
 
+    daily_session_closes_provided = daily_session_closes is not None
+
+    if daily_session_closes is None:
+        daily_session_closes = {}
+    elif not isinstance(daily_session_closes, dict):
+        raise ValueError(
+            "daily_session_closes must be a dictionary."
+        )
+    else:
+        daily_session_closes = dict(daily_session_closes)
+
+    for candle_timestamp, session_close in daily_session_closes.items():
+        if (
+            not isinstance(candle_timestamp, str)
+            or not candle_timestamp.strip()
+        ):
+            raise ValueError(
+                "Daily session-close mapping keys must be "
+                "non-empty timestamp strings."
+            )
+
+        if (
+            not isinstance(session_close, datetime)
+            or session_close.tzinfo is None
+            or session_close.utcoffset() is None
+        ):
+            raise ValueError(
+                "Every Daily session close must be a "
+                "timezone-aware datetime."
+            )
+
     timeframe_data = {}
     warmup_counts = {}
     data_sources = {}
+    candles_excluded_as_incomplete = {}
     warnings = []
 
     if len(normalized_start) == 10:
@@ -468,6 +557,30 @@ def load_historical_market_data(
             timeframe,
         )
 
+        if timeframe == "1D" and not daily_session_closes_provided:
+            exchange_timezone = response.get("exchange_timezone")
+
+            daily_session_closes = _build_daily_session_closes(
+                candles=validated_candles,
+                exchange_timezone=exchange_timezone,
+            )
+
+        excluded_count = response.get(
+            "candles_excluded_as_incomplete",
+            0,
+        )
+
+        if (
+            isinstance(excluded_count, bool)
+            or not isinstance(excluded_count, int)
+            or excluded_count < 0
+        ):
+            raise ValueError(
+                f"Invalid incomplete candle count for {timeframe}."
+            )
+
+        candles_excluded_as_incomplete[timeframe] = excluded_count
+
         timeframe_data[timeframe] = validated_candles
 
         warmup_counts[timeframe] = sum(
@@ -502,11 +615,13 @@ def load_historical_market_data(
         force_refresh=force_refresh,
     )
 
-    warnings.append(
-        "Daily candle availability must be determined using "
-        "an explicit session-close time. Do not assume that "
-        "midnight UTC represents the Daily session close."
-    )
+    if not daily_session_closes_provided:
+        warnings.append(
+            "Daily bar completion boundaries are derived from "
+            "Twelve Data candle timestamps and exchange timezone. "
+            "They represent provider calendar-day boundaries, "
+            "not verified broker trading-session closes."
+        )
 
     return HistoricalMarketData(
         symbol=market_data_symbol,
@@ -517,4 +632,6 @@ def load_historical_market_data(
         warnings=warnings,
         data_sources=data_sources,
         conversion_data=conversion_data,
+        daily_session_closes=daily_session_closes,
+        candles_excluded_as_incomplete=candles_excluded_as_incomplete,
     )

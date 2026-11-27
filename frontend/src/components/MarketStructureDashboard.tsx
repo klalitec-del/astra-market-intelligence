@@ -14,7 +14,8 @@ type MarketStructureDashboardProps = {
   details: StructureDetails
   candlesAnalyzed: number
   timeframe: string
-  dataSource: string
+  marketDataSource: string
+  analysisInputSource: string
   analysisStatus: string
 }
 
@@ -99,12 +100,13 @@ export default function MarketStructureDashboard({
   details,
   candlesAnalyzed,
   timeframe,
-  dataSource,
+  marketDataSource,
+  analysisInputSource,
   analysisStatus,
 }: MarketStructureDashboardProps) {
   const isSimulated =
-    dataSource.toLowerCase().includes('simulated') ||
-    dataSource.toLowerCase().includes('demo')
+    marketDataSource.toLowerCase().includes('simulated') ||
+    marketDataSource.toLowerCase().includes('demo')
 
   return (
     <section className="space-y-4 rounded-xl border border-slate-800 bg-[#0d1320] p-5">
@@ -184,20 +186,45 @@ export default function MarketStructureDashboard({
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-4">
-        <span className="text-xs text-slate-500">
-          Data source: {dataSource}
-        </span>
+      {/* Data source and verification information */}
+      <div className="space-y-3 border-t border-slate-800 pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-slate-400">
+            Market data provider
+          </span>
 
-        <span
-          className={`rounded-full px-3 py-1 text-xs ${
-            isSimulated
-              ? 'bg-amber-500/10 text-amber-300'
-              : 'bg-slate-800 text-slate-300'
-          }`}
-        >
-          {isSimulated ? 'Simulated data' : 'Source not verified here'}
-        </span>
+          <span className="text-xs font-semibold text-cyan-300">
+            {marketDataSource || 'Unknown'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-slate-400">
+            Analysis input
+          </span>
+
+          <span className="text-xs font-semibold text-slate-300">
+            {analysisInputSource || 'Unknown'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-slate-400">
+            Data verification
+          </span>
+
+          <span
+            className={`rounded-full px-3 py-1 text-xs ${
+              isSimulated
+                ? 'bg-amber-500/10 text-amber-300'
+                : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            {isSimulated
+              ? 'Simulated data'
+              : 'Provider identified · Independent verification not performed'}
+          </span>
+        </div>
       </div>
 
       <p className="text-xs leading-5 text-slate-500">

@@ -8,6 +8,7 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from fastapi import HTTPException
@@ -33,6 +34,45 @@ CACHE_TTL = {
 }
 
 MAX_HISTORICAL_CANDLES = 5000
+
+
+def _parse_provider_timestamp(
+    raw_timestamp: str,
+    timeframe: str,
+    exchange_timezone: str | None = None,
+) -> datetime:
+    """Parse provider timestamps and normalize them to UTC."""
+
+    if not isinstance(raw_timestamp, str):
+        raise ValueError("Candle timestamp must be a string.")
+
+    if timeframe == "1D":
+        if not isinstance(exchange_timezone, str) or not exchange_timezone:
+            raise ValueError(
+                "Daily candles require provider exchange_timezone metadata."
+            )
+
+        try:
+            local_timezone = ZoneInfo(exchange_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise ValueError(
+                f"Invalid provider exchange timezone: {exchange_timezone}"
+            ) from error
+
+        try:
+            parsed = datetime.strptime(raw_timestamp, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            parsed = datetime.strptime(raw_timestamp, "%Y-%m-%d")
+
+        parsed = parsed.replace(tzinfo=local_timezone)
+
+    else:
+        parsed = datetime.strptime(
+            raw_timestamp,
+            "%Y-%m-%d %H:%M:%S",
+        ).replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
 
 
 def validate_date_range(
@@ -159,6 +199,7 @@ def _fetch_candles_from_provider(
     count: int = 120,
     start_date: str | None = None,
     end_date: str | None = None,
+    now: datetime | None = None,
 ) -> dict:
     """Fetch OHLC candles from Twelve Data."""
 
@@ -312,24 +353,24 @@ def _fetch_candles_from_provider(
             detail="Twelve Data returned too few candles for analysis.",
         )
 
+    meta = payload.get("meta")
+
+    if not isinstance(meta, dict):
+        meta = {}
+
+    exchange_timezone = meta.get("exchange_timezone")
+
     candles = []
 
     try:
         for item in raw_values:
-
             raw_timestamp = item["datetime"]
 
-            try:
-                timestamp = datetime.strptime(
-                    raw_timestamp,
-                    "%Y-%m-%d %H:%M:%S",
-                ).replace(tzinfo=timezone.utc)
-
-            except ValueError:
-                timestamp = datetime.strptime(
-                    raw_timestamp,
-                    "%Y-%m-%d",
-                ).replace(tzinfo=timezone.utc)
+            timestamp = _parse_provider_timestamp(
+                raw_timestamp=raw_timestamp,
+                timeframe=timeframe,
+                exchange_timezone=exchange_timezone,
+            )
 
             candle = {
                 "timestamp": timestamp.isoformat(),
@@ -386,9 +427,27 @@ def _fetch_candles_from_provider(
     original_count = len(candles)
 
     if timeframe == "1D":
-        # Conservatively exclude the newest Daily candle until
-        # the provider's exact session completion boundary is verified.
-        candles = candles[:-1]
+        try:
+            exchange_tz = ZoneInfo(exchange_timezone)
+            reference_time = now if now is not None else datetime.now(timezone.utc)
+
+            if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+                raise ValueError("Reference time must be timezone-aware.")
+
+            current_exchange_date = reference_time.astimezone(exchange_tz).date()
+
+            candles = [
+                candle
+                for candle in candles
+                if datetime.fromisoformat(candle["timestamp"])
+                .astimezone(exchange_tz).date() < current_exchange_date
+            ]
+
+        except (ValueError, TypeError, OverflowError, KeyError) as error:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not validate Daily candle completion.",
+            ) from error
 
     else:
         try:
@@ -438,6 +497,7 @@ def _fetch_candles_from_provider(
         "symbol": symbol,
         "timeframe": timeframe,
         "data_source": "TWELVE_DATA",
+        "exchange_timezone": exchange_timezone,
         "candles_excluded_as_incomplete": excluded_incomplete_candles,
         "warning": (
             "Prices are supplied by Twelve Data and may differ "
@@ -445,6 +505,7 @@ def _fetch_candles_from_provider(
             "the instrument matches your broker before trading."
         ),
         "candles": candles,
+        
     }
 
 

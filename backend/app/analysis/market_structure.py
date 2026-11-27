@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any
 import math
 from numbers import Real
+from app.analysis.liquidity_pools import detect_equal_liquidity_pools
 
 
 def validate_candle_order(
@@ -76,6 +77,40 @@ def validate_candle_data(
             )
 
 
+def _order_swings_chronologically(
+    swings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Order swings by candle index when indices are available.
+
+    If no swings have indices, preserve the original list order.
+    Reject mixed indexed and unindexed records because their
+    chronological relationship cannot be determined reliably.
+    """
+    if not swings:
+        return []
+
+    indexed = ["index" in swing for swing in swings]
+
+    if not any(indexed):
+        return list(swings)
+
+    if not all(indexed):
+        raise ValueError(
+            "All swing records must contain an index when "
+            "chronological ordering is required."
+        )
+
+    for swing in swings:
+        index = swing["index"]
+
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError(
+                "Swing indices must be non-negative integers."
+            )
+
+    return sorted(swings, key=lambda swing: swing["index"])
+
 
 def classify_market_structure(
     swings: list[dict[str, Any]],
@@ -85,6 +120,9 @@ def classify_market_structure(
 
     Requires at least two swing highs and two swing lows.
     """
+
+    swings = _order_swings_chronologically(swings)
+
     swing_highs = [
         swing for swing in swings
         if swing["type"] == "swing_high"
@@ -125,6 +163,8 @@ def get_structure_details(
     swings: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Explain the classification using the two latest confirmed swings."""
+
+    swings = _order_swings_chronologically(swings)
 
     swing_highs = [
         swing for swing in swings
@@ -266,7 +306,10 @@ def analyze_structure(
     validate_candle_data(candles)
 
     swings = detect_swings(candles)
-
+    liquidity_pools = detect_equal_liquidity_pools(
+        candles,
+        swings,
+    )
     market_structure_classification = classify_market_structure(swings)
     structure_details = get_structure_details(swings)
     events = []
@@ -278,6 +321,60 @@ def analyze_structure(
 
     trend = "neutral"
 
+    protected_levels = {
+        "protected_high": None,
+        "protected_low": None,
+    }
+    pending_protected_level = None
+
+    def update_protected_level(direction, breakout_index):
+        nonlocal pending_protected_level
+
+        if direction == "bullish":
+            target_key = "protected_low"
+            target_type = "swing_low"
+        else:
+            target_key = "protected_high"
+            target_type = "swing_high"
+
+        candidates = [
+            swing for swing in swings
+            if (
+                swing["type"] == target_type
+                and swing["index"] < breakout_index
+                and (swing["type"], swing["index"])
+                not in broken_swing_keys
+            )
+        ]
+
+        candidate = (
+            max(candidates, key=lambda swing: swing["index"])
+            if candidates else None
+        )
+
+        pending_protected_level = None
+
+        if candidate is None:
+            protected_levels[target_key] = None
+            return
+
+        record = {
+            "index": candidate["index"],
+            "timestamp": candidate["timestamp"],
+            "confirmed_at_index": candidate["confirmed_at_index"],
+            "price": candidate["price"],
+            "status": "active",
+        }
+
+        if candidate["confirmed_at_index"] < breakout_index:
+            protected_levels[target_key] = record
+        else:
+            protected_levels[target_key] = None
+            pending_protected_level = {
+                "key": target_key,
+                "swing": candidate,
+            }
+
     for i, candle in enumerate(candles):
         # A swing becomes available only after its
         # right-hand confirmation candles have closed.
@@ -288,6 +385,40 @@ def analyze_structure(
 
         previous_close = candles[i - 1]["close"]
         close = candle["close"]
+
+        # Activate a pending level only after its confirmation candle.
+        if (
+            pending_protected_level is not None
+            and pending_protected_level["swing"]["confirmed_at_index"] < i
+        ):
+            pending_swing = pending_protected_level["swing"]
+            pending_key = pending_protected_level["key"]
+
+            protected_levels[pending_key] = {
+                "index": pending_swing["index"],
+                "timestamp": pending_swing["timestamp"],
+                "confirmed_at_index": pending_swing["confirmed_at_index"],
+                "price": pending_swing["price"],
+                "status": "active",
+            }
+            pending_protected_level = None
+
+        # A close beyond a protected level invalidates it.
+        protected_low = protected_levels["protected_low"]
+        if (
+            protected_low is not None
+            and protected_low["status"] == "active"
+            and close < protected_low["price"]
+        ):
+            protected_low["status"] = "broken"
+
+        protected_high = protected_levels["protected_high"]
+        if (
+            protected_high is not None
+            and protected_high["status"] == "active"
+            and close > protected_high["price"]
+        ):
+            protected_high["status"] = "broken"
 
         # Use the most recent confirmed, unbroken swing
         # as the candidate structural level.
@@ -346,6 +477,7 @@ def analyze_structure(
 
             events.append({
                 "type": event_type,
+                "index": i,
                 "classification": classification,
                 "direction": "bullish",
                 "timestamp": candle["timestamp"],
@@ -381,6 +513,7 @@ def analyze_structure(
                         (swing["type"], swing["index"])
                     )
 
+            update_protected_level("bullish", i)
             trend = "bullish"
 
         elif broke_low:
@@ -396,6 +529,7 @@ def analyze_structure(
 
             events.append({
                 "type": event_type,
+                "index": i,
                 "classification": classification,
                 "direction": "bearish",
                 "timestamp": candle["timestamp"],
@@ -431,6 +565,7 @@ def analyze_structure(
                         (swing["type"], swing["index"])
                     )
 
+            update_protected_level("bearish", i)
             trend = "bearish"
 
         # A potential sweep occurs when the wick passes a
@@ -529,6 +664,8 @@ def analyze_structure(
     "market_structure_classification": market_structure_classification,
     "swings": swings,
     "events": events,
+    "protected_levels": protected_levels,
     "liquidity_levels": liquidity_levels,
+    "liquidity_pools": liquidity_pools,
     "structure_details": structure_details,
 }

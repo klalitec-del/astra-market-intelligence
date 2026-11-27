@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import MarketChart from './components/MarketChart'
 import MarketStructureDashboard from './components/MarketStructureDashboard'
+import MultiTimeframeDashboard, { type MultiTimeframeAnalysis } from './components/MultiTimeframeDashboard'
 import './App.css'
 
 const API_BASE = 'http://127.0.0.1:8000'
@@ -116,6 +117,58 @@ type AnalysisResult = {
 }
 
 /**
+ * Extracts useful error information from FastAPI responses.
+ * Handles both string errors and Pydantic validation errors.
+ */
+async function getErrorDetail(
+  response: Response,
+): Promise<string> {
+  try {
+    const body: unknown = await response.json()
+
+    if (
+      typeof body === 'object' &&
+      body !== null &&
+      'detail' in body
+    ) {
+      const detail = body.detail
+
+      if (typeof detail === 'string') {
+        return detail
+      }
+
+      if (Array.isArray(detail)) {
+        return detail
+          .map((item) => {
+            if (
+              typeof item === 'object' &&
+              item !== null &&
+              'msg' in item &&
+              typeof item.msg === 'string'
+            ) {
+              const location =
+                'loc' in item && Array.isArray(item.loc)
+                  ? item.loc.join('.')
+                  : 'request'
+
+              return `${location}: ${item.msg}`
+            }
+
+            return JSON.stringify(item)
+          })
+          .join('; ')
+      }
+
+      return JSON.stringify(detail)
+    }
+  } catch {
+    // The server did not return a readable JSON error body.
+  }
+
+  return ''
+}
+
+/**
  * Display precision is a UI convention, not a statement about
  * the broker's actual tick size or instrument contract specifications.
  */
@@ -158,17 +211,29 @@ function formatPrice(
 
 function App() {
   const [timeframe, setTimeframe] = useState('M15')
+
   const [category, setCategory] =
     useState<InstrumentCategory>('Forex')
+
   const [selectedSymbol, setSelectedSymbol] =
     useState<string>('EUR/USD')
 
   const [candles, setCandles] = useState<Candle[]>([])
   const [dataSource, setDataSource] = useState('')
   const [dataWarning, setDataWarning] = useState('')
-  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
+
+  const [analysis, setAnalysis] =
+    useState<AnalysisResult | null>(null)
+
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  const [multiTimeframeAnalysis, setMultiTimeframeAnalysis] =
+    useState<MultiTimeframeAnalysis | null>(null)
+  const [multiTimeframeLoading, setMultiTimeframeLoading] =
+    useState(false)
+  const [multiTimeframeError, setMultiTimeframeError] = useState('')
+
   const [selectedEvent, setSelectedEvent] =
     useState<StructureEvent | null>(null)
 
@@ -196,20 +261,10 @@ function App() {
       )
 
       if (!response.ok) {
-        let detail = ''
-
-        try {
-          const body = await response.json()
-          detail =
-            typeof body.detail === 'string'
-              ? ` ${body.detail}`
-              : ''
-        } catch {
-          // The server did not return a JSON error body.
-        }
+        const detail = await getErrorDetail(response)
 
         throw new Error(
-          `Could not load ${symbol}. HTTP ${response.status}.${detail}`,
+          `Could not load ${symbol}. HTTP ${response.status}.${detail ? ` ${detail}` : ''}`,
         )
       }
 
@@ -228,17 +283,29 @@ function App() {
       }
 
       if (!data.data_source) {
-        throw new Error('The provider did not identify its data source.')
+        throw new Error(
+          'The provider did not identify its data source.',
+        )
       }
 
       if (
         !Array.isArray(data.candles) ||
         data.candles.length < 10
       ) {
-        throw new Error('The provider returned too few candles.')
+        throw new Error(
+          'The provider returned too few candles.',
+        )
       }
 
-      const loadedCandles = data.candles
+      // Normalize missing or null volume values.
+      // The backend expects a number, not null.
+      const loadedCandles: Candle[] = data.candles.map(
+        (candle) => ({
+          ...candle,
+          volume: candle.volume ?? 0,
+        }),
+      )
+
       let previousTimestamp = -Infinity
 
       for (const candle of loadedCandles) {
@@ -264,10 +331,13 @@ function App() {
 
         if (
           !prices.every(
-            (price) => Number.isFinite(price) && price > 0,
+            (price) =>
+              Number.isFinite(price) && price > 0,
           )
         ) {
-          throw new Error('Market data contains invalid prices.')
+          throw new Error(
+            'Market data contains invalid prices.',
+          )
         }
 
         if (
@@ -284,48 +354,71 @@ function App() {
               candle.high,
             )
         ) {
-          throw new Error('Market data contains invalid OHLC values.')
+          throw new Error(
+            'Market data contains invalid OHLC values.',
+          )
         }
       }
 
-      const analysisResponse = await fetch(
-        `${API_BASE}/api/analyze/structure`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            symbol: data.symbol,
-            timeframe: selectedTimeframe,
-            candles: loadedCandles,
-          }),
-        },
-      )
-
-      if (!analysisResponse.ok) {
-        throw new Error(
-          `Market data loaded, but analysis failed. HTTP ${analysisResponse.status}.`,
-        )
-      }
-
-      const analysisData: AnalysisResult =
-        await analysisResponse.json()
-
-      if (
-        analysisData.symbol !== data.symbol ||
-        analysisData.timeframe !== selectedTimeframe
-      ) {
-        throw new Error(
-          'The analysis response does not match the selected instrument and timeframe.',
-        )
-      }
-
+      // Save valid market data immediately.
+      // This means the dashboard can retain the candles
+      // even if structural analysis subsequently fails.
       setCandles(loadedCandles)
       setDataSource(data.data_source)
       setDataWarning(data.warning || '')
-      setAnalysis(analysisData)
+
+      // Structural analysis is handled separately.
+      // An analysis failure should not erase valid market data.
+      try {
+        const analysisResponse = await fetch(
+          `${API_BASE}/api/analyze/structure`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              symbol: data.symbol,
+              timeframe: selectedTimeframe,
+              candles: loadedCandles,
+            }),
+          },
+        )
+
+        if (!analysisResponse.ok) {
+          const detail = await getErrorDetail(
+            analysisResponse,
+          )
+
+          throw new Error(
+            `HTTP ${analysisResponse.status}.${detail ? ` ${detail}` : ''}`,
+          )
+        }
+
+        const analysisData: AnalysisResult =
+          await analysisResponse.json()
+
+        if (
+          analysisData.symbol !== data.symbol ||
+          analysisData.timeframe !== selectedTimeframe
+        ) {
+          throw new Error(
+            'The analysis response does not match the selected instrument and timeframe.',
+          )
+        }
+
+        setAnalysis(analysisData)
+      } catch (analysisError) {
+        setAnalysis(null)
+
+        setError(
+          analysisError instanceof Error
+            ? `Market data loaded successfully, but structural analysis failed: ${analysisError.message}`
+            : 'Market data loaded successfully, but an unexpected structural analysis error occurred.',
+        )
+      }
     } catch (err) {
+      // This outer catch handles market-data failures.
       setCandles([])
       setDataSource('')
       setDataWarning('')
@@ -341,11 +434,70 @@ function App() {
     }
   }
 
+  async function loadMultiTimeframeAnalysis(
+    symbol: string = selectedSymbol,
+  ) {
+    setMultiTimeframeLoading(true)
+    setMultiTimeframeError("")
+    setMultiTimeframeAnalysis(null)
+
+    try {
+      const query = new URLSearchParams({
+        count: "120",
+        symbol,
+      })
+
+      const response = await fetch(
+        API_BASE + "/api/market/analyze/multi-timeframe?" + query.toString(),
+      )
+
+      if (!response.ok) {
+        const detail = await getErrorDetail(response)
+        throw new Error(
+          "HTTP " + response.status + "." + (detail ? " " + detail : ""),
+        )
+      }
+
+      const data = await response.json() as MultiTimeframeAnalysis & {
+        analysis_status?: string
+      }
+
+      if (data.symbol !== symbol) {
+        throw new Error(
+          "Requested " + symbol + ", but the endpoint returned " + data.symbol + ".",
+        )
+      }
+
+      if (data.analysis_status !== "completed") {
+        throw new Error("The multi-timeframe analysis did not complete.")
+      }
+
+      setMultiTimeframeAnalysis(data)
+    } catch (err) {
+      setMultiTimeframeAnalysis(null)
+      setMultiTimeframeError(
+        err instanceof Error
+          ? err.message
+          : "An unexpected multi-timeframe analysis error occurred.",
+      )
+    } finally {
+      setMultiTimeframeLoading(false)
+    }
+  }
+
   useEffect(() => {
     void loadMarketData(timeframe, selectedSymbol)
+
     // loadMarketData intentionally runs when the selected market changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe, selectedSymbol])
+
+  useEffect(() => {
+    void loadMultiTimeframeAnalysis(selectedSymbol)
+
+    // loadMultiTimeframeAnalysis intentionally runs when the selected market changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSymbol])
 
   function changeCategory(value: string) {
     if (!Object.hasOwn(INSTRUMENTS, value)) return
@@ -353,7 +505,10 @@ function App() {
     const nextCategory = value as InstrumentCategory
 
     setCategory(nextCategory)
-    setSelectedSymbol(INSTRUMENTS[nextCategory][0].symbol)
+
+    setSelectedSymbol(
+      INSTRUMENTS[nextCategory][0].symbol,
+    )
   }
 
   const bullishEvents =
@@ -400,7 +555,9 @@ function App() {
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                dataSource ? 'bg-emerald-400' : 'bg-amber-400'
+                dataSource
+                  ? 'bg-emerald-400'
+                  : 'bg-amber-400'
               }`}
             />
 
@@ -503,7 +660,10 @@ function App() {
                 type="button"
                 disabled={loading}
                 onClick={() =>
-                  void loadMarketData(timeframe, selectedSymbol)
+                  void loadMarketData(
+                    timeframe,
+                    selectedSymbol,
+                  )
                 }
                 className="min-h-11 rounded-lg bg-cyan-500 px-4 text-sm font-semibold text-slate-950 hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -547,7 +707,10 @@ function App() {
             role="alert"
             className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300"
           >
-            <p className="font-semibold">Market data error</p>
+            <p className="font-semibold">
+              Dashboard warning
+            </p>
+
             <p className="mt-1">{error}</p>
           </div>
         )}
@@ -558,14 +721,25 @@ function App() {
           </p>
         )}
 
+        <MultiTimeframeDashboard
+          analysis={multiTimeframeAnalysis}
+          loading={multiTimeframeLoading}
+          error={multiTimeframeError}
+        />
+
         {analysis && (
           <MarketStructureDashboard
-            classification={analysis.market_structure_classification}
-            structuralDirection={analysis.current_structural_direction}
+            classification={
+              analysis.market_structure_classification
+            }
+            structuralDirection={
+              analysis.current_structural_direction
+            }
             details={analysis.structure_details}
             candlesAnalyzed={analysis.candles_analyzed}
             timeframe={analysis.timeframe}
-            dataSource={analysis.data_source}
+            marketDataSource={dataSource}
+            analysisInputSource={analysis.data_source}
             analysisStatus={analysis.analysis_status}
           />
         )}
@@ -620,10 +794,22 @@ function App() {
 
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
-                { label: 'Latest Open', value: latestCandle?.open },
-                { label: 'Latest High', value: latestCandle?.high },
-                { label: 'Latest Low', value: latestCandle?.low },
-                { label: 'Latest Close', value: latestCandle?.close },
+                {
+                  label: 'Latest Open',
+                  value: latestCandle?.open,
+                },
+                {
+                  label: 'Latest High',
+                  value: latestCandle?.high,
+                },
+                {
+                  label: 'Latest Low',
+                  value: latestCandle?.low,
+                },
+                {
+                  label: 'Latest Close',
+                  value: latestCandle?.close,
+                },
               ].map((item) => (
                 <div
                   key={item.label}
@@ -634,26 +820,35 @@ function App() {
                   </p>
 
                   <p className="mt-2 font-mono text-sm">
-                    {formatPrice(item.value, selectedSymbol)}
+                    {formatPrice(
+                      item.value,
+                      selectedSymbol,
+                    )}
                   </p>
                 </div>
               ))}
             </div>
 
             <div className="mt-6">
-              {analysis && (
+              {candles.length > 0 ? (
                 <MarketChart
                   candles={candles}
-                  events={analysis.events}
-                  swings={analysis.swings}
+                  events={analysis?.events ?? []}
+                  swings={analysis?.swings ?? []}
                   selectedEvent={selectedEvent}
                 />
+              ) : (
+                <div className="flex min-h-64 items-center justify-center rounded-lg border border-slate-800 bg-[#090d16] p-6 text-center text-sm text-slate-400">
+                  Waiting for market candles.
+                </div>
               )}
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-5">
-            <h3 className="font-semibold">Analysis Summary</h3>
+            <h3 className="font-semibold">
+              Analysis Summary
+            </h3>
 
             <p className="mt-1 text-xs text-slate-500">
               Select an event to inspect it on the chart.
@@ -661,68 +856,86 @@ function App() {
 
             <div className="mt-5 space-y-3">
               {analysis?.events.length ? (
-                analysis.events.slice(-6).reverse().map((event, index) => {
-                  const isSelected =
-                    selectedEvent !== null &&
-                    selectedEvent.timestamp === event.timestamp &&
-                    selectedEvent.type === event.type &&
-                    selectedEvent.level === event.level
+                analysis.events
+                  .slice(-6)
+                  .reverse()
+                  .map((event, index) => {
+                    const isSelected =
+                      selectedEvent !== null &&
+                      selectedEvent.timestamp ===
+                        event.timestamp &&
+                      selectedEvent.type === event.type &&
+                      selectedEvent.level === event.level
 
-                  return (
-                    <button
-                      type="button"
-                      key={`${event.timestamp}-${event.type}-${index}`}
-                      onClick={() => setSelectedEvent(event)}
-                      className={`block w-full rounded-lg border p-3 text-left transition-colors ${
-                        isSelected
-                          ? 'border-sky-500 bg-sky-950/30'
-                          : 'border-slate-800 bg-[#090d16] hover:border-slate-600'
-                      }`}
-                      aria-pressed={isSelected}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold">
-                          {event.type.replaceAll('_', ' ')}
-                        </span>
+                    return (
+                      <button
+                        type="button"
+                        key={`${event.timestamp}-${event.type}-${index}`}
+                        onClick={() =>
+                          setSelectedEvent(event)
+                        }
+                        className={`block w-full rounded-lg border p-3 text-left transition-colors ${
+                          isSelected
+                            ? 'border-sky-500 bg-sky-950/30'
+                            : 'border-slate-800 bg-[#090d16] hover:border-slate-600'
+                        }`}
+                        aria-pressed={isSelected}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold">
+                            {event.type.replaceAll('_', ' ')}
+                          </span>
 
-                        <span
-                          className={`text-xs ${
-                            event.direction === 'bullish'
-                              ? 'text-emerald-400'
-                              : event.direction === 'bearish'
-                                ? 'text-rose-400'
-                                : 'text-amber-300'
-                          }`}
-                        >
-                          {event.direction ?? 'Potential'}
-                        </span>
-                      </div>
+                          <span
+                            className={`text-xs ${
+                              event.direction === 'bullish'
+                                ? 'text-emerald-400'
+                                : event.direction === 'bearish'
+                                  ? 'text-rose-400'
+                                  : 'text-amber-300'
+                            }`}
+                          >
+                            {event.direction ?? 'Potential'}
+                          </span>
+                        </div>
 
-                      <p className="mt-2 text-xs leading-5 text-slate-400">
-                        {event.explanation}
-                      </p>
+                        <p className="mt-2 text-xs leading-5 text-slate-400">
+                          {event.explanation}
+                        </p>
 
-                      <p className="mt-2 font-mono text-xs text-slate-500">
-                        Level: {formatPrice(event.level, selectedSymbol)}
-                      </p>
+                        <p className="mt-2 font-mono text-xs text-slate-500">
+                          Level:{' '}
+                          {formatPrice(
+                            event.level,
+                            selectedSymbol,
+                          )}
+                        </p>
 
-                      <p className="mt-2 text-xs text-sky-400">
-                        {isSelected ? 'Selected' : 'Click to inspect'}
-                      </p>
-                    </button>
-                  )
-                })
+                        <p className="mt-2 text-xs text-sky-400">
+                          {isSelected
+                            ? 'Selected'
+                            : 'Click to inspect'}
+                        </p>
+                      </button>
+                    )
+                  })
               ) : (
                 <p className="rounded-lg border border-slate-800 p-4 text-sm text-slate-400">
                   {loading
                     ? 'Waiting for analysis...'
-                    : 'No structural events were detected.'}
+                    : analysis
+                      ? 'No structural events were detected.'
+                      : candles.length > 0
+                        ? 'Candles are available, but structural analysis has not completed.'
+                        : 'No market data available.'}
                 </p>
               )}
             </div>
 
             <div className="mt-5 border-t border-slate-800 pt-5">
-              <h3 className="font-semibold">Event Details</h3>
+              <h3 className="font-semibold">
+                Event Details
+              </h3>
 
               <p className="mt-1 text-xs text-slate-500">
                 Details of the selected structural event
@@ -736,7 +949,8 @@ function App() {
                     </h4>
 
                     <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-sky-300">
-                      {selectedEvent.direction ?? 'Direction unavailable'}
+                      {selectedEvent.direction ??
+                        'Direction unavailable'}
                     </span>
                   </div>
 
@@ -747,7 +961,10 @@ function App() {
                       </p>
 
                       <p className="mt-1 font-mono text-sm">
-                        {formatPrice(selectedEvent.price, selectedSymbol)}
+                        {formatPrice(
+                          selectedEvent.price,
+                          selectedSymbol,
+                        )}
                       </p>
                     </div>
 
@@ -757,7 +974,10 @@ function App() {
                       </p>
 
                       <p className="mt-1 font-mono text-sm">
-                        {formatPrice(selectedEvent.level, selectedSymbol)}
+                        {formatPrice(
+                          selectedEvent.level,
+                          selectedSymbol,
+                        )}
                       </p>
                     </div>
                   </div>
@@ -768,7 +988,9 @@ function App() {
                     </p>
 
                     <p className="mt-1 text-sm">
-                      {new Date(selectedEvent.timestamp).toLocaleString()}
+                      {new Date(
+                        selectedEvent.timestamp,
+                      ).toLocaleString()}
                     </p>
                   </div>
 
@@ -789,7 +1011,10 @@ function App() {
                       </p>
 
                       <p className="mt-1 text-sm text-slate-300">
-                        {selectedEvent.confirmation.replaceAll('_', ' ')}
+                        {selectedEvent.confirmation.replaceAll(
+                          '_',
+                          ' ',
+                        )}
                       </p>
                     </div>
                   )}
@@ -812,7 +1037,9 @@ function App() {
         <section className="rounded-xl border border-slate-800 bg-[#0d1320] p-5">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h3 className="font-semibold">Liquidity Map</h3>
+              <h3 className="font-semibold">
+                Liquidity Map
+              </h3>
 
               <p className="mt-1 text-xs text-slate-500">
                 Confirmed swing levels · {selectedSymbol}
@@ -828,16 +1055,29 @@ function App() {
             <table className="w-full min-w-[500px] text-left text-sm">
               <thead className="border-b border-slate-800 text-xs text-slate-500">
                 <tr>
-                  <th className="px-3 py-3 font-medium">Level Type</th>
-                  <th className="px-3 py-3 font-medium">Price</th>
-                  <th className="px-3 py-3 font-medium">Status</th>
-                  <th className="px-3 py-3 font-medium">Timestamp</th>
+                  <th className="px-3 py-3 font-medium">
+                    Level Type
+                  </th>
+
+                  <th className="px-3 py-3 font-medium">
+                    Price
+                  </th>
+
+                  <th className="px-3 py-3 font-medium">
+                    Status
+                  </th>
+
+                  <th className="px-3 py-3 font-medium">
+                    Timestamp
+                  </th>
                 </tr>
               </thead>
 
               <tbody>
-                {analysis?.liquidity_levels.slice(-12).reverse().map(
-                  (level, index) => (
+                {analysis?.liquidity_levels
+                  .slice(-12)
+                  .reverse()
+                  .map((level, index) => (
                     <tr
                       key={`${level.timestamp}-${level.type}-${index}`}
                       className="border-b border-slate-800/60"
@@ -847,7 +1087,10 @@ function App() {
                       </td>
 
                       <td className="px-3 py-3 font-mono">
-                        {formatPrice(level.price, selectedSymbol)}
+                        {formatPrice(
+                          level.price,
+                          selectedSymbol,
+                        )}
                       </td>
 
                       <td className="px-3 py-3">
@@ -865,11 +1108,12 @@ function App() {
                       </td>
 
                       <td className="px-3 py-3 text-xs text-slate-500">
-                        {new Date(level.timestamp).toLocaleString()}
+                        {new Date(
+                          level.timestamp,
+                        ).toLocaleString()}
                       </td>
                     </tr>
-                  ),
-                )}
+                  ))}
               </tbody>
             </table>
           </div>
@@ -897,9 +1141,13 @@ function MetricCard({
 }) {
   return (
     <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-5">
-      <p className="text-sm text-slate-400">{title}</p>
+      <p className="text-sm text-slate-400">
+        {title}
+      </p>
 
-      <p className="mt-3 text-2xl font-bold">{value}</p>
+      <p className="mt-3 text-2xl font-bold">
+        {value}
+      </p>
 
       <p className="mt-2 text-xs leading-5 text-slate-500">
         {description}

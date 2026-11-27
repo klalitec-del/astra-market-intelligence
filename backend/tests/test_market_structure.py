@@ -657,3 +657,134 @@ def test_bearish_choch_is_classified_as_reversal():
     )
 
     assert bearish_choch["classification"] == "reversal"
+
+def test_classification_uses_chronological_swing_indices():
+    swings = [
+        {"type": "swing_high", "price": 1.1100, "index": 5},
+        {"type": "swing_low", "price": 1.1030, "index": 6},
+        {"type": "swing_high", "price": 1.1050, "index": 1},
+        {"type": "swing_low", "price": 1.1000, "index": 2},
+    ]
+
+    assert classify_market_structure(swings) == "bullish"
+
+
+def test_structure_details_uses_chronological_swing_indices():
+    swings = [
+        {"type": "swing_high", "price": 1.1100, "index": 5},
+        {"type": "swing_low", "price": 1.1030, "index": 6},
+        {"type": "swing_high", "price": 1.1050, "index": 1},
+        {"type": "swing_low", "price": 1.1000, "index": 2},
+    ]
+
+    details = get_structure_details(swings)
+
+    assert details["highs_direction"] == "rising"
+    assert details["lows_direction"] == "rising"
+    assert details["previous_swing_high"] == 1.1050
+    assert details["latest_swing_high"] == 1.1100
+    assert details["previous_swing_low"] == 1.1000
+    assert details["latest_swing_low"] == 1.1030
+
+
+def test_classification_rejects_mixed_indexed_and_unindexed_swings():
+    swings = [
+        {"type": "swing_high", "price": 1.1050, "index": 1},
+        {"type": "swing_high", "price": 1.1100, "index": 5},
+        {"type": "swing_low", "price": 1.1000},
+        {"type": "swing_low", "price": 1.1030, "index": 6},
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="All swing records must contain an index",
+    ):
+        classify_market_structure(swings)
+
+
+@pytest.mark.parametrize("invalid_index", [-1, True, 1.5, "2"])
+def test_classification_rejects_invalid_swing_indices(invalid_index):
+    swings = [
+        {"type": "swing_high", "price": 1.1050, "index": 1},
+        {"type": "swing_high", "price": 1.1100, "index": 5},
+        {"type": "swing_low", "price": 1.1000, "index": 2},
+        {"type": "swing_low", "price": 1.1030, "index": invalid_index},
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="Swing indices must be non-negative integers",
+    ):
+        classify_market_structure(swings)
+
+
+def test_same_candle_breaking_both_levels_records_bearish_break_and_high_sweep():
+    candles = []
+
+    for i in range(12):
+        candles.append({
+            "timestamp": i,
+            "open": 100.0,
+            "high": 104.0,
+            "low": 96.0,
+            "close": 100.0,
+            "volume": 100.0,
+        })
+
+    # Create a confirmed swing high and swing low.
+    candles[5]["high"] = 108.0
+    candles[5]["low"] = 92.0
+
+    # Price crosses both levels intrabar but closes below
+    # the swing low.
+    candles[9] = {
+        "timestamp": 9,
+        "open": 100.0,
+        "high": 110.0,
+        "low": 88.0,
+        "close": 89.0,
+        "volume": 100.0,
+    }
+
+    result = analyze_structure(candles)
+
+    events = [
+        event for event in result["events"]
+        if event["timestamp"] == 9
+    ]
+
+    structural_events = [
+        event for event in events
+        if event["type"] in {"BOS", "CHOCH"}
+    ]
+
+    assert len(structural_events) == 1
+    assert structural_events[0]["type"] == "BOS"
+    assert structural_events[0]["direction"] == "bearish"
+
+    assert any(
+        event["type"] == "liquidity_sweep"
+        and event["direction"] == "above_high"
+        for event in events
+    )
+
+    assert not any(
+        event["type"] == "ambiguous_break"
+        for event in events
+    )
+
+def test_internal_protected_low_is_assigned_after_bos_confirmation_delay():
+    result = analyze_structure(make_structure_test_candles())
+
+    protected_levels = result["protected_levels"]
+    protected_low = protected_levels["protected_low"]
+
+    # The swing low at index 4 is confirmed on the BOS candle
+    # at index 6, so it becomes available from index 7.
+    assert protected_low is not None
+    assert protected_low["index"] == 4
+    assert protected_low["price"] == 4
+    assert protected_low["confirmed_at_index"] == 6
+
+    # The later bearish close below 4 breaks the protected low.
+    assert protected_low["status"] == "broken"
